@@ -1,0 +1,11 @@
+ollama
+faster-whisper
+edge-tts>=7.4.2
+sounddevice
+numpy
+webrtcvad-wheels
+pygame
+websockets
+av
+piper-tts
+pillow

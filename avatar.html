@@ -1,0 +1,910 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ari</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    background: radial-gradient(ellipse at 50% 30%, #3b2a5c 0%, #1b1430 60%, #0e0a1a 100%);
+    font-family: system-ui, sans-serif; color: #cfc6ee;
+  }
+  body.transparent { background: transparent; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud { position: fixed; left: 12px; bottom: 10px; font-size: 12px; pointer-events: none; }
+  body.transparent #hud { display: none; }
+  #pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
+          background: rgba(0,0,0,.4); }
+  #dot { width: 8px; height: 8px; border-radius: 50%; background: #e0566b; }
+  #dot.on { background: #4ade80; }
+  #ticker { margin-top: 6px; opacity: 0; transition: opacity .6s; }
+  #ticker.show { opacity: .85; }
+  #note { margin-top: 6px; max-width: 60vw; opacity: .7; }
+  /* Subtitles: shown in normal and ?transparent mode (for OBS). Turn off with ?subs=0 */
+  #subs { position: fixed; left: 50%; bottom: 6vh; transform: translateX(-50%); max-width: 80vw; text-align: center;
+          font-size: clamp(20px, 3.4vw, 46px); font-weight: 700; line-height: 1.25; color: #fff;
+          pointer-events: none; z-index: 5; opacity: 0; transition: opacity .25s; }
+  #subs.show { opacity: 1; }
+  #subs span { opacity: .5; transition: opacity .12s;
+               text-shadow: 0 0 6px #000, 2px 2px 0 #000, -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000; }
+  #subs span.said { opacity: 1; }
+  #debug {
+    position: fixed; right: 10px; top: 10px; display: none; flex-direction: column; gap: 4px;
+    background: rgba(0,0,0,.45); padding: 10px; border-radius: 10px; font-size: 12px; max-height: 92vh; overflow: auto;
+  }
+  #debug button { cursor: pointer; padding: 3px 8px; border-radius: 6px; border: 0; }
+  #debug h4 { margin: 6px 0 2px; font-weight: 600; opacity: .8; }
+  #drop {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(20,10,40,.7); font-size: 22px; pointer-events: none;
+  }
+</style>
+
+<!-- Pinned versions. Needs internet once per browser session (cached afterwards). -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.0/examples/jsm/",
+    "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.5.5/lib/three-vrm.module.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="hud">
+  <div id="pill"><span id="dot"></span><span id="pilltext">Starting...</span></div>
+  <div id="ticker"></div>
+  <div id="note"></div>
+</div>
+<div id="subs"></div>
+<div id="drop">Drop a .vrm file to load it</div>
+<div id="debug"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ===========================================================================
+// SETTINGS (edit freely)
+// ===========================================================================
+const params = new URLSearchParams(location.search);
+const WS_URL = `ws://127.0.0.1:${params.get('ws') || 8765}`;
+const MODEL_URL = '/model.vrm';   // put your own model next to the Python script as model.vrm
+// Free placeholder (pixiv's official sample, permitted for everyone). Used only if model.vrm is missing.
+const FALLBACK_MODEL_URL =
+  'https://raw.githubusercontent.com/pixiv/three-vrm/dev/packages/three-vrm/examples/models/VRM1_Constraint_Twist_Sample.vrm';
+
+// Your own room: put room.glb next to the Python script. If it looks too big, too small or she is
+// standing in the wrong spot, change these (meters; turn is in degrees).
+const ROOM_SCALE = 1;
+const ROOM_MOVE = { x: 0, y: 0, z: 0 };
+const ROOM_TURN = 0;
+
+const ARM_DOWN = 1.2;            // how far the arms are lowered from the T-pose (radians)
+const MOTION = Number(params.get('motion') || 1);   // 1 = normal, 1.5 = more animated, 0.5 = calmer
+const IDLE_GESTURE_EVERY = [6000, 13000];            // ms between random idle gestures
+const IDLE_RELAX_MS = 9000;      // after this long without activity she drifts back to neutral
+// Camera framing (meters above/below the head). Default is head-and-shoulders. Press F to toggle full body.
+// In head-and-shoulders view the arm/hand animations are switched off, since the arms are out of frame.
+const FRAMES = { bust: { top: 0.175, bottom: 0.51, halfWidth: 0.42 }, full: { top: 0.20, bottom: 1.00, halfWidth: 0.58 } };
+
+// Expressions each mood turns on (VRM preset names) + a persistent body pose per mood.
+// Bone offsets are [x, y, z] in radians. Left arm hangs at z = -ARM_DOWN, right arm at +ARM_DOWN.
+const MOODS = {
+  neutral:   { expr: {} },
+  happy:     { expr: { happy: 1 },                  bones: { head: [-0.03, 0, 0.07], spine: [-0.02, 0, 0] } },
+  excited:   { expr: { happy: 1, surprised: 0.25 }, bones: { head: [-0.06, 0, 0.08], spine: [-0.04, 0, 0],
+                 leftUpperArm: [0, 0, 0.18], rightUpperArm: [0, 0, -0.18] } },
+  shy:       { expr: { relaxed: 0.7, happy: 0.2 },  bones: { head: [0.13, 0.2, -0.1], spine: [0.05, 0.1, 0],
+                 leftUpperArm: [-0.3, 0, 0.15, 0.6], rightUpperArm: [-0.3, 0, -0.15, 0.6],   // hands together at the chest
+                 leftLowerArm: [0, -1.9, 0], rightLowerArm: [0, 1.9, 0] } },
+  pouty:     { expr: { angry: 0.45, sad: 0.15 },    bones: { head: [0.05, 0.35, 0.05], spine: [0.04, 0.25, 0],
+                 leftShoulder: [0, 0, 0.14], rightShoulder: [0, 0, -0.14],
+                 leftUpperArm: [0, 0, -0.12], rightUpperArm: [0, 0, 0.12] } },
+  sad:       { expr: { sad: 1 },                    bones: { head: [0.22, 0, 0.03], spine: [0.1, 0, 0], chest: [0.05, 0, 0],
+                 leftShoulder: [0, 0, -0.12], rightShoulder: [0, 0, 0.12] } },
+  surprised: { expr: { surprised: 1 },              bones: { head: [-0.1, 0, 0], spine: [-0.05, 0, 0],
+                 leftUpperArm: [-0.1, 0, 0.3], rightUpperArm: [-0.1, 0, -0.3] } },
+  annoyed:   { expr: { angry: 0.7 },                bones: { head: [0.03, 0.25, 0], spine: [0.02, 0.15, 0],
+                 leftShoulder: [0, 0, 0.1], rightShoulder: [0, 0, -0.1] } },
+  sleepy:    { expr: { relaxed: 0.9 }, lid: 0.55,   bones: { head: [0.2, 0, 0.1], spine: [0.07, 0, 0] } },
+  asleep:    { expr: { relaxed: 1 }, lid: 1,        bones: { head: [0.34, 0, 0.14], spine: [0.1, 0, 0], chest: [0.04, 0, 0] } },   // "go to sleep": eyes closed
+};
+// One-shot gesture played when she switches to a mood
+const MOOD_GESTURE = { happy: 'bounce', excited: 'bounce', surprised: 'jump_back', annoyed: 'shake',
+                       sad: 'sigh', sleepy: 'yawn', pouty: 'huff', shy: 'tilt' };
+// 'stretch' (arms out wide) was removed from the idle gestures: it looked like a T-pose
+const IDLE_GESTURES = ['tilt', 'look_around', 'shift', 'shrug', 'nod'];
+
+const EXPR_NAMES = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
+const VISEMES = ['aa', 'ih', 'ou', 'ee', 'oh'];
+const BONES = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head', 'leftShoulder', 'rightShoulder',
+               'leftUpperArm', 'rightUpperArm', 'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand'];
+
+// ===========================================================================
+// THREE.js scene
+// ===========================================================================
+const transparent = params.has('transparent');
+if (transparent) document.body.classList.add('transparent');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 30);
+const sun = new THREE.DirectionalLight(0xffffff, Math.PI * 0.9);
+sun.position.set(0.8, 1.4, 2);
+scene.add(sun, new THREE.AmbientLight(0xffffff, 0.9));
+
+const lookTarget = new THREE.Object3D();
+scene.add(lookTarget);
+
+let vrm = null;
+let modelTop = 1.6;   // head height, set after load
+let bustMode = params.get('frame') !== 'full';
+
+// ---- VR (PSVR2 via SteamVR, or any WebXR headset). Open the page with ?vr and click "ENTER VR". ----
+const VR_DISTANCE = 1.3;   // meters in front of you (room-scale origin = where you stood when you entered)
+let inXR = false;
+if (params.has('vr')) {
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType('local-floor');
+  document.body.appendChild(VRButton.createButton(renderer));
+  renderer.xr.addEventListener('sessionstart', () => {
+    inXR = true;
+    scene.background = new THREE.Color(0x1b1430);
+    room.position.z = -VR_DISTANCE;          // keep the room around her
+    if (vrm) vrm.scene.visible = true;
+  });
+  renderer.xr.addEventListener('sessionend', () => {
+    inXR = false;
+    scene.background = null;
+    room.position.z = 0;
+    fitCamera();
+  });
+}
+
+// ---- Her room: built from simple shapes, so there is nothing to download. ----
+// Press R to hide/show it, or open the page with ?room=0. It is never shown in ?transparent (OBS) mode.
+// Sizes are in meters; she stands at 0,0,0 and the back wall is 2 m behind her.
+const room = new THREE.Group();
+scene.add(room);
+room.visible = !transparent && params.get('room') !== '0';
+
+function paint(w, h, draw) {                       // a texture drawn on a 2D canvas
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+function add(geometry, material, x, y, z) {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, y, z);
+  room.add(mesh);
+  return mesh;
+}
+const matte = (color) => new THREE.MeshLambertMaterial({ color });
+const lit = (color) => new THREE.MeshBasicMaterial({ color });        // ignores the lights: looks like it glows
+const box = (w, h, d, color, x, y, z) => add(new THREE.BoxGeometry(w, h, d), matte(color), x, y, z);
+const ball = (r, color, x, y, z) => add(new THREE.SphereGeometry(r, 16, 12), matte(color), x, y, z);
+const glowTex = paint(64, 64, (g) => {
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+});
+function glow(size, color, opacity, x, y, z) {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial(
+    { map: glowTex, color, opacity, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  s.scale.setScalar(size); s.position.set(x, y, z); room.add(s);
+  return s;
+}
+
+// walls
+const wall = matte(0x6a5488);
+add(new THREE.PlaneGeometry(6, 3), wall, 0, 1.5, -2);
+add(new THREE.PlaneGeometry(6, 3), wall, -3, 1.5, 1).rotation.y = Math.PI / 2;
+add(new THREE.PlaneGeometry(6, 3), wall, 3, 1.5, 1).rotation.y = -Math.PI / 2;
+box(6, 0.1, 0.04, 0xd9cbe8, 0, 0.05, -1.98);      // skirting board
+
+// wooden floor and rug
+const planks = paint(512, 512, (g, w, h) => {
+  const tones = ['#8a5f45', '#7d553e', '#93684c', '#855b42'];
+  for (let i = 0; i < 8; i++) {
+    g.fillStyle = tones[i % 4]; g.fillRect(i * 64, 0, 64, h);
+    g.fillStyle = 'rgba(0,0,0,.3)'; g.fillRect(i * 64, 0, 2, h); g.fillRect(i * 64, (i * 197) % h, 64, 2);
+  }
+});
+planks.wrapS = planks.wrapT = THREE.RepeatWrapping; planks.repeat.set(3, 3);
+add(new THREE.PlaneGeometry(6, 6), new THREE.MeshLambertMaterial({ map: planks }), 0, 0, 1).rotation.x = -Math.PI / 2;
+add(new THREE.CircleGeometry(1.05, 48), matte(0xc98ba6), 0, 0.004, -0.15).rotation.x = -Math.PI / 2;
+add(new THREE.CircleGeometry(0.8, 48), matte(0xe3b4c4), 0, 0.006, -0.15).rotation.x = -Math.PI / 2;
+const shadow = add(new THREE.PlaneGeometry(0.8, 0.55), new THREE.MeshBasicMaterial(
+  { map: glowTex, color: 0x000000, transparent: true, opacity: 0.55, depthWrite: false }), 0, 0.009, 0);
+shadow.rotation.x = -Math.PI / 2;
+
+// window: the sky in it follows your clock
+const skyCanvas = document.createElement('canvas');
+skyCanvas.width = 256; skyCanvas.height = 272;
+const skyTex = new THREE.CanvasTexture(skyCanvas);
+skyTex.colorSpace = THREE.SRGBColorSpace;
+add(new THREE.PlaneGeometry(0.8, 0.85), new THREE.MeshBasicMaterial({ map: skyTex }), -1.02, 1.56, -1.985);
+function paintSky() {
+  const hour = new Date().getHours(), g = skyCanvas.getContext('2d'), w = skyCanvas.width, h = skyCanvas.height;
+  const night = hour < 6 || hour >= 20, golden = !night && (hour < 8 || hour >= 17);
+  const [top, bottom] = night ? ['#0b1030', '#2b2a5e'] : golden ? ['#5a5aa0', '#ffb070'] : ['#5aa7ee', '#cfeaff'];
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  gr.addColorStop(0, top); gr.addColorStop(1, bottom);
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#fff';
+  if (night) for (let i = 0; i < 45; i++) g.fillRect((i * 97) % w, (i * 61) % (h - 70), 2, 2);
+  g.fillStyle = night ? '#f4f0d8' : golden ? '#ffe0a0' : '#fffbe0';
+  g.beginPath(); g.arc(178, golden ? 160 : 62, 24, 0, Math.PI * 2); g.fill();
+  g.fillStyle = night ? '#141433' : golden ? '#5b3f66' : '#6f9c8a';       // rooftops / hills
+  for (let i = 0; i < 6; i++) g.fillRect(i * 46, h - 30 - ((i * 37) % 45), 44, 80);
+  skyTex.needsUpdate = true;
+}
+paintSky();
+setInterval(paintSky, 60000);
+for (const [w, h, x, y] of [[0.88, 0.05, -1.02, 2.01], [0.96, 0.06, -1.02, 1.11], [0.05, 0.9, -1.445, 1.56],
+                            [0.05, 0.9, -0.595, 1.56], [0.025, 0.85, -1.02, 1.56], [0.8, 0.025, -1.02, 1.56]])
+  box(w, h, 0.06, 0xf1e9f7, x, y, -1.96);
+box(1.35, 0.03, 0.03, 0x3c2c4e, -1.02, 2.09, -1.9);                      // curtain rod
+for (const x of [-1.55, -0.49])
+  for (let i = -1; i <= 1; i++)
+    add(new THREE.CylinderGeometry(0.038, 0.055, 1.25, 10), matte(0xb9628a), x + i * 0.062, 1.46, -1.9);
+
+// string lights
+const bulbColors = [0xffd9a0, 0xffb3c7, 0xfff1c9];
+for (let i = 0; i <= 26; i++) {
+  const x = -2 + i * (4 / 26), y = 1.99 - 0.06 * Math.abs(Math.sin(i * Math.PI / 6.5)), c = bulbColors[i % 3];
+  add(new THREE.SphereGeometry(0.018, 8, 6), lit(c), x, y, -1.8);
+  glow(0.13, c, 0.55, x, y, -1.78);
+}
+
+// shelves with books and ornaments
+const bookColors = [0xd96c75, 0x6c8fd9, 0xe0b45a, 0x6fb58f, 0x9b7bd0, 0xf0e6d8];
+for (const [y, count] of [[1.72, 7], [1.33, 5]]) {
+  box(0.85, 0.035, 0.2, 0xc9a07c, 1.08, y, -1.9);
+  let x = 0.72;
+  for (let i = 0; i < count; i++) {
+    const w = 0.035 + ((i * 7) % 3) * 0.01, h = 0.17 + ((i * 5 + count) % 4) * 0.022;
+    box(w, h, 0.14, bookColors[(i + count) % 6], x + w / 2, y + 0.018 + h / 2, -1.9);
+    x += w + 0.006;
+  }
+}
+add(new THREE.CylinderGeometry(0.055, 0.042, 0.09, 16), matte(0xe8d5c0), 1.37, 1.78, -1.9);
+ball(0.085, 0x5f9d6c, 1.37, 1.89, -1.9);
+ball(0.075, 0xf2c6d4, 1.3, 1.42, -1.9);                                  // plush friend
+ball(0.052, 0xf2c6d4, 1.3, 1.52, -1.9);
+for (const dx of [-0.038, 0.038]) ball(0.022, 0xf2c6d4, 1.3 + dx, 1.565, -1.9);
+
+// side table with a lamp
+box(0.5, 0.04, 0.4, 0xc9a07c, 1.45, 0.72, -1.75);
+for (const dx of [-0.21, 0.21]) box(0.04, 0.7, 0.36, 0x9c7459, 1.45 + dx, 0.35, -1.75);
+add(new THREE.CylinderGeometry(0.02, 0.08, 0.22, 12), matte(0x3c2c4e), 1.45, 0.85, -1.75);
+add(new THREE.CylinderGeometry(0.1, 0.17, 0.2, 24, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0xffd9a0, side: THREE.DoubleSide }), 1.45, 1.03, -1.75);
+glow(1.0, 0xffb060, 0.45, 1.45, 1.02, -1.62);
+
+// sofa
+box(1.25, 0.3, 0.6, 0x4f6f9e, -1.3, 0.25, -1.62);
+box(1.25, 0.45, 0.18, 0x45618c, -1.3, 0.6, -1.88);
+for (const x of [-1.98, -0.62]) box(0.14, 0.5, 0.62, 0x45618c, x, 0.35, -1.62);
+box(0.32, 0.28, 0.1, 0xe3b4c4, -1.62, 0.55, -1.73).rotation.z = 0.18;
+box(0.3, 0.26, 0.1, 0xf0dca0, -1.02, 0.54, -1.73).rotation.z = -0.14;
+
+// potted plant
+add(new THREE.CylinderGeometry(0.16, 0.12, 0.3, 20), matte(0xd98e6a), 2.2, 0.15, -1.65);
+for (let i = 0; i < 14; i++) {
+  const a = i * 2.4, r = 0.06 + (i % 4) * 0.035;
+  ball(0.11, i % 2 ? 0x5f9d6c : 0x4a8459, 2.2 + Math.cos(a) * r, 0.42 + i * 0.045, -1.65 + Math.sin(a) * r)
+    .scale.set(1, 0.6, 1);
+}
+
+// If there is a room.glb, it replaces the built-in room (her floor shadow stays).
+(async () => {
+  try {
+    const res = await fetch('/room.glb');
+    if (!res.ok) return;                                     // no file: keep the built-in room
+    const gltf = await new GLTFLoader().parseAsync(await res.arrayBuffer(), '/');
+    const own = gltf.scene;
+    own.scale.setScalar(ROOM_SCALE);
+    own.position.set(ROOM_MOVE.x, ROOM_MOVE.y, ROOM_MOVE.z);
+    own.rotation.y = THREE.MathUtils.degToRad(ROOM_TURN);
+    for (const child of room.children) child.visible = child === shadow;
+    room.add(own);
+  } catch (e) {
+    console.error(e);
+    setNote('Could not load room.glb: ' + e.message);
+  }
+})();
+
+function fitCamera() {
+  if (inXR) return;   // the headset drives the camera
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  const fov = THREE.MathUtils.degToRad(camera.fov);
+  const F = bustMode ? FRAMES.bust : FRAMES.full;
+  const top = modelTop + F.top, bottom = modelTop - F.bottom;
+  const span = top - bottom;
+  const distH = (span / 2) / Math.tan(fov / 2);
+  const distW = (F.halfWidth / camera.aspect) / Math.tan(fov / 2);   // keep the shoulders (or arms) in view
+  const dist = Math.max(distH, distW) * 1.04;
+  camera.position.set(0, (top + bottom) / 2, dist);
+  camera.lookAt(0, (top + bottom) / 2, 0);
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', fitCamera);
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'f' || e.key === 'F') { bustMode = !bustMode; fitCamera(); ticker(bustMode ? 'head and shoulders' : 'full body'); }
+  if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !transparent) room.visible = !room.visible;
+});
+fitCamera();
+
+// ===========================================================================
+// HUD
+// ===========================================================================
+const $ = (id) => document.getElementById(id);
+function setConn(on) {
+  $('dot').classList.toggle('on', on);
+  $('pilltext').textContent = on ? 'Connected to Python' : 'Not connected: is the Python program running?';
+}
+// ---- Subtitles: the sentence she is saying, words light up as they are spoken ----
+const subsOn = params.get('subs') !== '0';
+const subsEl = document.getElementById('subs');
+let subsTimer = null, subsHide = null, subsWords = [], subsStart = 0, subsDur = 1;
+function showSubtitle(text, durMs, holdMs) {
+  if (!subsOn || !text) return;
+  clearTimeout(subsHide); clearInterval(subsTimer);
+  subsEl.textContent = '';                                   // textContent only: viewer text can never inject HTML
+  const words = String(text).split(/\s+/).filter(Boolean);
+  subsWords = words.map((w, i) => {
+    const s = document.createElement('span');
+    s.textContent = w + (i < words.length - 1 ? ' ' : '');
+    subsEl.appendChild(s);
+    return s;
+  });
+  subsEl.classList.add('show');
+  subsStart = performance.now();
+  subsDur = Math.max(600, durMs || String(text).length * 65);
+  const step = () => {
+    const n = Math.ceil(Math.min(1, (performance.now() - subsStart) / subsDur) * subsWords.length);
+    subsWords.forEach((s, i) => s.classList.toggle('said', i < n));
+  };
+  step();
+  subsTimer = setInterval(step, 60);
+  if (holdMs) subsHide = setTimeout(hideSubtitle, subsDur + holdMs);
+}
+function hideSubtitle() { clearInterval(subsTimer); subsEl.classList.remove('show'); }
+
+let tickerTimer = null;
+function ticker(text) {
+  const el = $('ticker');
+  el.textContent = text;
+  el.classList.add('show');
+  clearTimeout(tickerTimer);
+  tickerTimer = setTimeout(() => el.classList.remove('show'), 2500);
+}
+function setNote(text) { $('note').textContent = text || ''; }
+setConn(false);
+
+// ===========================================================================
+// Model loading
+// ===========================================================================
+const loader = new GLTFLoader();
+loader.register((parser) => new VRMLoaderPlugin(parser));
+
+async function loadVRM(url, label) {
+  const gltf = await loader.loadAsync(url);
+  const loaded = gltf.userData.vrm;
+  if (!loaded) throw new Error('Not a VRM file');
+  VRMUtils.removeUnnecessaryVertices?.(gltf.scene);
+  VRMUtils.combineSkeletons?.(gltf.scene);
+  VRMUtils.rotateVRM0?.(loaded);                 // VRM 0.x faces the other way
+  loaded.scene.traverse((o) => { o.frustumCulled = false; });
+
+  if (vrm) { scene.remove(vrm.scene); VRMUtils.deepDispose(vrm.scene); }
+  vrm = loaded;
+  vrm.scene.visible = false;       // stays hidden until the resting pose is applied (no T-pose flash while loading)
+  primeFrames = 3;
+  setTimeout(() => { if (vrm === loaded) { primeFrames = 0; vrm.scene.visible = true; } }, 1500);   // safety: never stay hidden
+  scene.add(vrm.scene);
+  vrm.expressionNames = new Set(Object.keys(vrm.expressionManager?.expressionMap ?? {}));
+  if (vrm.lookAt) vrm.lookAt.target = lookTarget;
+  vrm.nodes = {};
+  for (const b of BONES) vrm.nodes[b] = vrm.humanoid.getNormalizedBoneNode(b);
+
+  // Some models (VRM 0.x, e.g. from VRoid) have their bone axes mirrored (X and Z flipped).
+  // Test it: drop the left arm with the normal rotation and see if the hand really ends up lower.
+  vrm.flip = false;
+  {
+    const ua = vrm.nodes.leftUpperArm, hd = vrm.nodes.leftHand || vrm.nodes.leftLowerArm;
+    if (ua && hd) {
+      ua.rotation.set(0, 0, -ARM_DOWN);
+      vrm.scene.updateMatrixWorld(true);
+      const dropped = hd.getWorldPosition(new THREE.Vector3()).y - ua.getWorldPosition(new THREE.Vector3()).y;
+      ua.rotation.set(0, 0, 0);
+      vrm.flip = dropped > 0;
+      console.log('[avatar] arm test: hand y offset', dropped.toFixed(3), '-> mirrored axes:', vrm.flip);
+    }
+  }
+  vrm.scene.updateMatrixWorld(true);
+  const head = vrm.nodes.head;
+  modelTop = head ? head.getWorldPosition(new THREE.Vector3()).y + 0.1 : 1.6;
+  fitCamera();
+  setNote(label);
+  notifyReady();
+}
+
+(async () => {
+  try {
+    await loadVRM(MODEL_URL, '');
+  } catch (e) {
+    console.warn('model.vrm not found, using placeholder', e);
+    try {
+      await loadVRM(FALLBACK_MODEL_URL, 'Using the placeholder model. Save your VRM as model.vrm next to the script, or drop a .vrm file on this page.');
+    } catch (e2) {
+      setNote('Could not load any model: ' + e2.message);
+    }
+  }
+})();
+
+// Drag & drop a .vrm onto the page to try it instantly
+const dropEl = $('drop');
+window.addEventListener('dragover', (e) => { e.preventDefault(); dropEl.style.display = 'flex'; });
+window.addEventListener('dragleave', () => { dropEl.style.display = 'none'; });
+window.addEventListener('drop', async (e) => {
+  e.preventDefault(); dropEl.style.display = 'none';
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+  try { await loadVRM(URL.createObjectURL(file), 'Loaded ' + file.name); }
+  catch (err) { setNote('Could not load that file: ' + err.message); }
+});
+
+// ===========================================================================
+// Animation helpers
+// ===========================================================================
+const damp = (dt, rate) => 1 - Math.exp(-dt * rate);
+const clamp01 = (x) => Math.min(1, Math.max(0, x));
+const smooth = (x) => { x = clamp01(x); return x * x * (3 - 2 * x); };
+// rise over [0,a], hold until b, fall over [b,1]
+const pulse = (u, a = 0.25, b = 0.75) => smooth(u / a) * (1 - smooth((u - b) / (1 - b)));
+// smooth pseudo-random wander in [-1, 1]
+const sn = (t, seed) => (Math.sin(t + seed) + 0.5 * Math.sin(t * 2.3 + seed * 1.7) + 0.7 * Math.sin(t * 0.43 + seed * 2.9)) / 2.2;
+
+// Per-frame accumulators: every animation layer ADDS rotations here, then they are smoothed and applied.
+const acc = {}, cur = {}, moodCur = {};
+for (const b of BONES) { acc[b] = [0, 0, 0, 0]; cur[b] = [0, 0, 0, 0]; moodCur[b] = [0, 0, 0, 0]; }
+const _twistAxis = new THREE.Vector3(1, 0, 0), _q = new THREE.Quaternion(), _eye = new THREE.Vector3();
+// A(bone, x, y, z, twist): twist spins the bone about its own length (used to aim the elbow)
+const A = (bone, x = 0, y = 0, z = 0, tw = 0) => { const a = acc[bone]; a[0] += x; a[1] += y; a[2] += z; a[3] += tw; };
+// Extras that are not bone rotations (body offset, extra expression weights, gaze)
+const X = { x: 0, y: 0, aa: 0, blink: 0, happy: 0, surprised: 0, gx: 0, gy: 0 };
+const bodyCur = { x: 0, y: 0 };
+
+// ---------------------------------------------------------------------------
+// One-shot gestures. u runs 0..1 over `dur` seconds.
+// Left arm hangs at z=-ARM_DOWN, right at +ARM_DOWN. x<0 swings an arm forward.
+// Forearm bend forward: left y<0, right y>0. With the upper arm horizontal, forearm up: right z<0, left z>0.
+// ---------------------------------------------------------------------------
+const GESTURES = {
+  wave:  { dur: 2.8, fn(u) {
+    const e = pulse(u, 0.16, 0.84), w = Math.sin(u * Math.PI * 2 * 3.4) * e;
+    A('rightUpperArm', -0.25 * e, 0, -(ARM_DOWN + 0.05) * e);
+    A('rightLowerArm', 0, 0.2 * e, -1.15 * e + w * 0.4);
+    A('head', -0.03 * e, -0.12 * e, 0.09 * e);
+    X.happy += 0.7 * e;
+  } },
+  nod:   { dur: 1.0, fn(u) {
+    const s = Math.sin(u * Math.PI * 2 * 1.7) * pulse(u, 0.1, 0.9);
+    A('head', 0.16 * s, 0, 0); A('neck', 0.07 * s, 0, 0);
+  } },
+  shake: { dur: 1.3, fn(u) {
+    const s = Math.sin(u * Math.PI * 2 * 2.4) * pulse(u, 0.1, 0.85);
+    A('head', 0, 0.32 * s, 0); A('neck', 0, 0.12 * s, 0); A('spine', 0, 0.05 * s, 0);
+  } },
+  bounce: { dur: 1.2, fn(u) {
+    const e = pulse(u, 0.1, 0.9), s = Math.abs(Math.sin(u * Math.PI * 2));
+    X.y += 0.035 * s * e; A('spine', -0.03 * s * e, 0, 0); A('head', 0.05 * s * e, 0, 0.05 * e);
+    A('leftUpperArm', 0, 0, 0.12 * s * e); A('rightUpperArm', 0, 0, -0.12 * s * e);
+  } },
+  cheer: { dur: 2.4, fn(u) {
+    const e = pulse(u, 0.18, 0.82), s = Math.abs(Math.sin(u * Math.PI * 5)) * e;
+    A('leftUpperArm', -0.1 * e, 0, (ARM_DOWN + 0.85) * e); A('rightUpperArm', -0.1 * e, 0, -(ARM_DOWN + 0.85) * e);
+    A('leftLowerArm', 0, -0.25 * e, 0.2 * e); A('rightLowerArm', 0, 0.25 * e, -0.2 * e);
+    X.y += 0.05 * s; A('head', -0.12 * e, 0, 0); A('spine', -0.05 * e, 0, 0);
+    X.happy += e;
+  } },
+  jump_back: { dur: 1.3, fn(u) {
+    const e = pulse(u, 0.1, 0.5);
+    X.y += 0.03 * Math.sin(clamp01(u * 2.2) * Math.PI);
+    A('hips', -0.05 * e, 0, 0); A('spine', -0.1 * e, 0, 0); A('head', -0.12 * e, 0, 0);
+    A('leftUpperArm', -0.35 * e, 0, 0.3 * e); A('rightUpperArm', -0.35 * e, 0, -0.3 * e);
+    A('leftLowerArm', 0, -0.9 * e, 0); A('rightLowerArm', 0, 0.9 * e, 0);
+    X.surprised += e;
+  } },
+  shrug: { dur: 1.6, fn(u) {
+    const e = pulse(u, 0.22, 0.7);
+    A('leftShoulder', 0, 0, 0.3 * e); A('rightShoulder', 0, 0, -0.3 * e);
+    A('leftUpperArm', -0.1 * e, 0, 0.2 * e); A('rightUpperArm', -0.1 * e, 0, -0.2 * e);
+    A('leftLowerArm', 0, -1.1 * e, 0); A('rightLowerArm', 0, 1.1 * e, 0);
+    A('head', 0, 0, 0.13 * e);
+  } },
+  tilt: { dur: 2.4, fn(u) {
+    const e = pulse(u, 0.3, 0.7);
+    A('head', 0.03 * e, 0.12 * e, 0.24 * e); A('neck', 0, 0.05 * e, 0.1 * e);
+    X.gx += 0.15 * e;
+  } },
+  look_around: { dur: 3.2, fn(u) {
+    const e = pulse(u, 0.1, 0.9), s = Math.sin(u * Math.PI * 2);
+    X.gx += 0.85 * s * e; X.gy += 0.1 * e;
+    A('head', 0, 0.28 * s * e, 0); A('neck', 0, 0.1 * s * e, 0);
+  } },
+  shift: { dur: 2.6, fn(u) {
+    const e = pulse(u, 0.35, 0.65);
+    A('hips', 0, 0.09 * e, 0.11 * e); A('spine', 0, -0.05 * e, -0.08 * e); A('head', 0, -0.05 * e, -0.03 * e);
+    X.x += 0.02 * e;
+  } },
+  stretch: { dur: 3.4, fn(u) {
+    const e = pulse(u, 0.3, 0.7);
+    A('leftUpperArm', -0.15 * e, 0, (ARM_DOWN + 1.75) * e); A('rightUpperArm', -0.15 * e, 0, -(ARM_DOWN + 1.75) * e);
+    A('spine', -0.09 * e, 0, 0); A('chest', -0.06 * e, 0, 0); A('head', -0.18 * e, 0, 0);
+    X.blink += 0.75 * e;
+  } },
+  yawn: { dur: 3.0, fn(u) {
+    const e = pulse(u, 0.25, 0.7);
+    X.aa += 0.95 * e; X.blink += 0.9 * e;
+    A('head', -0.16 * e, 0, 0); A('chest', -0.06 * e, 0, 0);
+    if (!bustMode) { A('rightUpperArm', -0.5 * e, 0, -0.5 * e); A('rightLowerArm', 0, 2.1 * e, 0); }   // hand to mouth
+  } },
+  sigh: { dur: 2.6, fn(u) {
+    const e = pulse(u, 0.3, 0.55), d = smooth(u * 1.4) * (1 - smooth((u - 0.7) / 0.3));
+    A('chest', -0.1 * e, 0, 0); A('leftShoulder', 0, 0, 0.12 * e); A('rightShoulder', 0, 0, -0.12 * e);
+    A('head', 0.2 * d, 0, 0); A('spine', 0.05 * d, 0, 0);
+  } },
+  huff: { dur: 1.7, fn(u) {
+    const e = pulse(u, 0.2, 0.7);
+    A('spine', 0.07 * e, -0.28 * e, 0); A('head', 0.05 * e, -0.38 * e, 0);
+    A('leftUpperArm', -0.1 * e, 0, 0.05 * e); A('rightUpperArm', -0.1 * e, 0, -0.05 * e);
+    A('leftLowerArm', 0, -1.2 * e, 0); A('rightLowerArm', 0, 1.2 * e, 0);
+    X.y += 0.012 * Math.abs(Math.sin(u * Math.PI * 3)) * e;
+  } },
+};
+const active = [];      // { name, start }
+// Arm-based gestures are replaced by head-only ones in head-and-shoulders view
+const BUST_ALIAS = { wave: 'nod', cheer: 'bounce', stretch: 'tilt' };
+function play(name) {
+  if (bustMode && BUST_ALIAS[name]) name = BUST_ALIAS[name];
+  if (!GESTURES[name]) return;
+  if (active.some((g) => g.name === name)) return;
+  active.push({ name, start: performance.now() });
+}
+
+// ===========================================================================
+// State
+// ===========================================================================
+let mood = 'neutral';
+let convState = 'idle';          // idle | listening | hearing | thinking | speaking
+let lastActivity = performance.now();
+let speech = null;               // { start, frameMs, env, last, dom, amt }
+let mouthS = 0, prevMouth = 0, talkE = 0;
+let headKick = 0, lastKick = 0, gPhase = 0;
+const exprCur = Object.fromEntries(EXPR_NAMES.map((n) => [n, 0]));
+const visemeCur = Object.fromEntries(VISEMES.map((n) => [n, 0]));
+let lidCur = 0;
+let nextBlink = performance.now() + 2000, blinkStart = -1e9;
+let nextGaze = 0; const gazeWant = { x: 0, y: 0 }; const gazeCur = { x: 0, y: 0 };
+let nextIdleGesture = performance.now() + 5000;
+let wHear = 0, wThink = 0;
+let primeFrames = 0;             // > 0 right after a model loads: snap to the pose instead of easing from the T-pose
+const override = {};              // debug: { bone: [x, y, z, twist] } added on top of everything
+let freeze = null;               // debug: { name, u } renders a gesture frozen at phase u
+let lastPythonMsg = 0, lastSpeechActive = 0;
+
+function handle(msg) {
+  lastActivity = performance.now();
+  lastPythonMsg = lastActivity;
+  switch (msg.type) {
+    case 'emotion': {
+      const m = MOODS[msg.value] ? msg.value : 'neutral';
+      if (m !== mood) { mood = m; if (MOOD_GESTURE[m]) play(MOOD_GESTURE[m]); }
+      ticker('mood: ' + m);
+      break;
+    }
+    case 'state':
+      convState = msg.value;
+      if (msg.value === 'hearing') ticker('hearing you...');
+      if (msg.value === 'thinking') ticker('thinking...');
+      break;
+    case 'speak':
+      speech = { start: performance.now(), frameMs: msg.frame_ms || 20, env: msg.envelope || [], last: -1 };
+      showSubtitle(msg.text, speech.env.length * speech.frameMs, 0);
+      if (convState !== 'speaking') {
+        convState = 'speaking'; ticker('speaking...');
+        speech.dom = Math.random() < 0.5 ? 'left' : 'right';
+        talkStyle.dom = speech.dom; talkStyle.amt = 0.5 + Math.random() * 0.5;
+      }
+      break;
+    case 'speak_end':
+      speech = null;
+      clearTimeout(subsHide);
+      subsHide = setTimeout(hideSubtitle, 900);              // a next sentence cancels this, so no flicker between sentences
+      break;
+    case 'subtitle':                                         // text-only line (used when the voice is offline)
+      showSubtitle(msg.text, msg.ms || 0, 1200);
+      break;
+    case 'gesture':
+      play(msg.value);
+      break;
+  }
+}
+const talkStyle = { dom: 'right', amt: 0.7 };
+
+// ===========================================================================
+// Per-frame animation
+// ===========================================================================
+let t = 0;
+
+function animate(dt) {
+  const now = performance.now();
+  t += dt;
+  const em = vrm.expressionManager;
+  const has = vrm.expressionNames;
+  const set = (name, v) => { if (has.has(name)) em.setValue(name, v); };
+
+  for (const b of BONES) { const a = acc[b]; a[0] = a[1] = a[2] = a[3] = 0; }
+  X.x = X.y = X.aa = X.blink = X.happy = X.surprised = X.gx = X.gy = 0;
+
+  // ---- 1. lip sync from the audio envelope Python sent ----
+  let mouth = 0;
+  if (speech) {
+    const i = Math.floor((now - speech.start) / speech.frameMs);
+    if (speech.env.length) {
+      if (i >= speech.env.length + 10) speech = null;
+      else {
+        // loudest value since the last rendered frame, so slow PCs never skip a sound
+        const from = Math.max(speech.last + 1, i - 12, 0), to = Math.min(i, speech.env.length - 1);
+        let peak = 0;
+        for (let k = from; k <= to; k++) peak = Math.max(peak, speech.env[k] || 0);
+        if (from > to && i >= 0 && i < speech.env.length) peak = speech.env[i] || 0;
+        speech.last = Math.max(speech.last, i);
+        mouth = peak / 100;
+      }
+    } else {
+      mouth = 0.35 + 0.35 * Math.sin(now / 70) * Math.sin(now / 173);   // no envelope: fake flapping
+    }
+  }
+  prevMouth = mouthS;
+  mouthS += (mouth - mouthS) * damp(dt, 24);
+  const speaking = speech !== null;
+  if (speaking) lastSpeechActive = now;
+  else if (convState === 'speaking' && now - lastSpeechActive > 1500) convState = 'listening';   // safety net if Python never says so
+  talkE += (mouthS - talkE) * damp(dt, 4);
+
+  if (!speaking && now - lastActivity > IDLE_RELAX_MS && mood !== 'neutral' && mood !== 'asleep') mood = 'neutral';
+  const M = MOODS[mood] || MOODS.neutral;
+  const K = MOTION;
+
+  // ---- 2. base pose: arms down ----
+  A('leftUpperArm', 0, 0, -ARM_DOWN); A('rightUpperArm', 0, 0, ARM_DOWN);
+  A('leftLowerArm', 0, -0.18, -0.08); A('rightLowerArm', 0, 0.18, 0.08);
+
+  // ---- 3. idle life: breathing, weight shift, head wander ----
+  const br = Math.sin(t * 1.6);
+  A('spine', br * 0.014, 0, 0); A('chest', br * 0.024, 0, 0); A('upperChest', br * 0.012, 0, 0);
+  A('leftShoulder', 0, 0, br * 0.03); A('rightShoulder', 0, 0, -br * 0.03);
+  const hipZ = sn(t * 0.35, 1) * 0.035 * K, hipY = sn(t * 0.3, 4) * 0.055 * K;
+  A('hips', 0, hipY, hipZ); A('spine', 0, -hipY * 0.5, -hipZ * 0.6);
+  A('head', sn(t * 0.7, 7) * 0.05 * K, sn(t * 0.55, 2) * 0.09 * K, sn(t * 0.45, 5) * 0.045 * K);
+  A('neck', sn(t * 0.6, 3) * 0.02 * K, sn(t * 0.5, 8) * 0.04 * K, 0);
+  A('leftUpperArm', sn(t * 0.5, 9) * 0.03, 0, br * 0.012); A('rightUpperArm', sn(t * 0.5, 11) * 0.03, 0, -br * 0.012);
+  X.y += br * 0.0025;
+
+  // ---- 4. mood pose (smoothly blended) ----
+  const kMood = primeFrames > 0 ? 1 : damp(dt, 3.5);
+  for (const b of BONES) {
+    let tgt = (M.bones && M.bones[b]) || [0, 0, 0, 0];
+    if (bustMode && /(Upper|Lower)Arm$/.test(b)) tgt = [0, 0, 0, 0];   // arms are out of frame
+    for (let k = 0; k < 4; k++) moodCur[b][k] += ((tgt[k] || 0) - moodCur[b][k]) * kMood;
+    A(b, moodCur[b][0], moodCur[b][1], moodCur[b][2], moodCur[b][3]);
+  }
+
+  // ---- 5. conversation state ----
+  wHear += ((convState === 'hearing' ? 1 : 0) - wHear) * damp(dt, 6);
+  wThink += ((convState === 'thinking' ? 1 : 0) - wThink) * damp(dt, 5);
+  if (wHear > 0.01) {                               // leans in and nods while you talk
+    A('spine', 0.05 * wHear, 0, 0);
+    A('head', wHear * (0.03 + 0.06 * Math.max(0, Math.sin(t * 2.4))), 0, 0.07 * wHear);
+    A('neck', 0.03 * wHear * Math.max(0, Math.sin(t * 2.4)), 0, 0);
+  }
+  if (wThink > 0.01) {                              // hand to chin (full body only), glancing up and away
+    A('head', -0.07 * wThink, 0.12 * wThink, 0.13 * wThink);
+    if (!bustMode) { A('rightUpperArm', -0.55 * wThink, 0, -0.55 * wThink); A('rightLowerArm', 0, 2.0 * wThink, 0); }
+    X.gx += -0.55 * wThink; X.gy += 0.3 * wThink;
+  }
+
+  // ---- 6. talking: head beats, lean, alternating hand gestures ----
+  headKick *= Math.exp(-dt * 7);
+  if (speaking && mouthS - prevMouth > 0.2 && now - lastKick > 280) { headKick = 0.06 + Math.random() * 0.05; lastKick = now; }
+  const e = talkE;
+  if (e > 0.01) {
+    A('head', headKick + e * 0.035 * Math.sin(t * 4.1), e * 0.11 * sn(t * 1.3, 5), e * 0.06 * Math.sin(t * 2.7));
+    A('spine', e * 0.035, 0, 0);
+    gPhase += dt * (1.8 + e * 1.6);
+    const amt = bustMode ? 0 : talkStyle.amt * K;      // hand gestures only when the arms are visible
+    const gl = Math.max(0, Math.sin(gPhase)) * e * amt * (talkStyle.dom === 'left' ? 1 : 0.5);
+    const gr = Math.max(0, Math.sin(gPhase + 2.3)) * e * amt * (talkStyle.dom === 'right' ? 1 : 0.5);
+    // open-palm "explaining" gesture: upper arm out and forward, forearm lifted
+    A('rightUpperArm', -0.3 * gr, 0, -0.55 * gr); A('rightLowerArm', 0, 1.1 * gr, -0.4 * gr);
+    A('leftUpperArm', -0.3 * gl, 0, 0.55 * gl);   A('leftLowerArm', 0, -1.1 * gl, 0.4 * gl);
+    A('rightShoulder', 0, 0, -0.04 * gr); A('leftShoulder', 0, 0, 0.04 * gl);
+  }
+
+  // ---- 7. one-shot gestures (mood reactions, random idle gestures, waves) ----
+  if (freeze) {
+    GESTURES[freeze.name].fn(freeze.u);
+  } else {
+    for (let i = active.length - 1; i >= 0; i--) {
+      const g = active[i], u = (now - g.start) / (GESTURES[g.name].dur * 1000);
+      if (u >= 1) { active.splice(i, 1); continue; }
+      GESTURES[g.name].fn(u);
+    }
+    const calm = mood !== 'asleep' && !speaking && convState !== 'thinking' && convState !== 'hearing' && active.length === 0;
+    if (calm && now > nextIdleGesture) {
+      let pick = IDLE_GESTURES[Math.floor(Math.random() * IDLE_GESTURES.length)];
+      if (mood === 'sleepy' && Math.random() < 0.5) pick = 'yawn';
+      if (mood === 'sad' && Math.random() < 0.5) pick = 'sigh';
+      play(pick);
+      nextIdleGesture = now + (IDLE_GESTURE_EVERY[0] + Math.random() * (IDLE_GESTURE_EVERY[1] - IDLE_GESTURE_EVERY[0])) / Math.max(0.5, K);
+    } else if (!calm && now > nextIdleGesture) {
+      nextIdleGesture = now + 4000;
+    }
+  }
+
+  for (const b in override) A(b, ...override[b]);   // debug experiments
+
+  // ---- 8. expressions ----
+  const moodScale = speaking ? 0.55 : 1;
+  for (const n of EXPR_NAMES) {
+    const target = Math.min(1, (M.expr[n] || 0) * moodScale + (n === 'happy' ? X.happy : 0) + (n === 'surprised' ? X.surprised : 0));
+    exprCur[n] += (target - exprCur[n]) * damp(dt, 6);
+    set(n, exprCur[n]);
+  }
+  if (now > nextBlink) {
+    blinkStart = now;
+    nextBlink = now + (Math.random() < 0.15 ? 260 : 2200 + Math.random() * 3600);
+  }
+  const bt = (now - blinkStart) / 160;
+  const blink = bt >= 0 && bt < 1 ? Math.sin(bt * Math.PI) : 0;
+  lidCur += ((M.lid || 0) - lidCur) * damp(dt, 3);
+  set('blink', Math.min(1, Math.max(blink, lidCur, X.blink)));
+
+  const alt = VISEMES[1 + (Math.floor(now / 150) % 4)];
+  for (const v of VISEMES) {
+    const target = v === 'aa' ? mouthS * 0.85 : v === alt ? mouthS * 0.35 : 0;
+    visemeCur[v] += (target - visemeCur[v]) * damp(dt, 20);
+    set(v, v === 'aa' ? Math.max(visemeCur[v], Math.min(1, X.aa)) : visemeCur[v]);
+  }
+
+  // ---- 9. gaze: small random glances, occasional bigger look-aways ----
+  if (now > nextGaze) {
+    const big = Math.random() < 0.2;
+    gazeWant.x = (Math.random() - 0.5) * (big ? 1.0 : 0.25);
+    gazeWant.y = (Math.random() - 0.5) * (big ? 0.5 : 0.14);
+    nextGaze = now + (big ? 700 + Math.random() * 500 : 1400 + Math.random() * 2600);
+  }
+  const gk = damp(dt, 9);
+  gazeCur.x += (gazeWant.x * (wHear > 0.5 ? 0.3 : 1) - gazeCur.x) * gk;
+  gazeCur.y += (gazeWant.y * (wHear > 0.5 ? 0.3 : 1) - gazeCur.y) * gk;
+  const eye = inXR ? camera.getWorldPosition(_eye) : camera.position;   // in VR she looks at your real head
+  lookTarget.position.set(eye.x + gazeCur.x + X.gx, eye.y + gazeCur.y + X.gy, eye.z);
+
+  // ---- 10. apply: smooth every bone toward its accumulated target ----
+  const kb = primeFrames > 0 ? 1 : damp(dt, 16);
+  for (const b of BONES) {
+    const node = vrm.nodes[b];
+    if (!node) continue;
+    const c = cur[b], a = acc[b];
+    c[0] += (a[0] - c[0]) * kb; c[1] += (a[1] - c[1]) * kb; c[2] += (a[2] - c[2]) * kb; c[3] += (a[3] - c[3]) * kb;
+    const m = vrm.flip ? -1 : 1;     // mirrored rig: flip the X and Z rotations and the twist
+    node.rotation.set(c[0] * m, c[1], c[2] * m);
+    if (Math.abs(c[3]) > 1e-4) node.quaternion.multiply(_q.setFromAxisAngle(_twistAxis, c[3] * m));
+  }
+  bodyCur.x += (X.x - bodyCur.x) * kb; bodyCur.y += (X.y - bodyCur.y) * kb;
+  vrm.scene.position.set(bodyCur.x, bodyCur.y, inXR ? -VR_DISTANCE : 0);
+
+  vrm.update(dt);
+  if (primeFrames > 0 && --primeFrames === 0) vrm.scene.visible = true;
+}
+
+// ===========================================================================
+// Render loop
+// ===========================================================================
+let lastFrame = performance.now();
+renderer.setAnimationLoop(() => {
+  const nowMs = performance.now();
+  const dt = Math.min((nowMs - lastFrame) / 1000, 0.1);
+  lastFrame = nowMs;
+  if (vrm) {
+    try { animate(dt); }
+    catch (err) { setNote('Animation error: ' + err.message); console.error(err); primeFrames = 0; vrm.scene.visible = true; }
+  }
+  renderer.render(scene, camera);
+});
+
+// ===========================================================================
+// Connection to the Python program
+// ===========================================================================
+let wsRef = null;
+function notifyReady() {          // tells Python the model is loaded, so it doesn't start talking too early
+  if (wsRef && wsRef.readyState === 1 && vrm) wsRef.send(JSON.stringify({ type: 'ready' }));
+}
+// ---- mute button: Python stops listening and speaking until you press it again (or the M key) ----
+const muteBtn = document.createElement('button');
+muteBtn.style.cssText = 'position:fixed;left:12px;top:12px;z-index:10;padding:8px 14px;border:0;border-radius:999px;'
+  + 'cursor:pointer;font:600 14px system-ui,sans-serif;color:#fff';
+document.body.appendChild(muteBtn);
+function showMuted(muted) {
+  muteBtn.textContent = muted ? 'Muted - click to unmute' : 'Mute';
+  muteBtn.style.background = muted ? '#c0394f' : 'rgba(0,0,0,.5)';
+  // in the OBS (?transparent) view the button only appears as a "muted" marker
+  muteBtn.style.display = transparent && !muted ? 'none' : '';
+}
+window.toggleMute = () => { if (wsRef && wsRef.readyState === 1) wsRef.send(JSON.stringify({ type: 'mute' })); };
+muteBtn.addEventListener('click', () => { window.toggleMute(); muteBtn.blur(); });
+window.addEventListener('keydown', (e) => { if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.altKey) window.toggleMute(); });
+showMuted(false);
+
+function connect() {
+  let ws;
+  try { ws = new WebSocket(WS_URL); } catch { setTimeout(connect, 2000); return; }
+  ws.onopen = () => { wsRef = ws; setConn(true); notifyReady(); };
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'muted') showMuted(msg.value); else handle(msg);
+    } catch (err) { console.warn(err); }
+  };
+  ws.onclose = () => { setConn(false); setTimeout(connect, 2000); };
+  ws.onerror = () => ws.close();
+}
+connect();
+
+// ===========================================================================
+// Debug tools: open  /?debug  to test moods, gestures and lip sync without Python
+// ===========================================================================
+window.__avatar = {
+  handle, play, get mood() { return mood; }, get vrm() { return vrm; }, get mouth() { return mouthS; },
+  get state() { return convState; }, GESTURES,
+  freeze(name, u) { freeze = name ? { name, u } : null; },
+  override,
+};
+if (params.has('debug')) {
+  const box = $('debug');
+  box.style.display = 'flex';
+  const section = (title) => { const h = document.createElement('h4'); h.textContent = title; box.appendChild(h); };
+  const btn = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.onclick = fn; box.appendChild(b); };
+  section('Moods');
+  for (const m of Object.keys(MOODS)) btn(m, () => handle({ type: 'emotion', value: m }));
+  section('Gestures');
+  for (const g of Object.keys(GESTURES)) btn(g, () => play(g));
+  section('States');
+  for (const s of ['hearing', 'thinking', 'listening']) btn(s, () => handle({ type: 'state', value: s }));
+  section('Voice');
+  btn('test talking (3 s)', () => {
+    const env = Array.from({ length: 150 }, (_, i) => Math.max(0, Math.round(60 + 40 * Math.sin(i / 3) * Math.sin(i / 7))));
+    handle({ type: 'speak', frame_ms: 20, envelope: env });
+  });
+}
+</script>
+</body>
+</html>

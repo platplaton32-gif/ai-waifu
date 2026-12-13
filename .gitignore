@@ -1,0 +1,13 @@
+.venv/
+memory.json
+voices/
+model.vrm
+__pycache__/
+# never share your API key
+gemini_key.txt
+gemeni_key.txt
+memory.tmp
+*.broken.json
+backup_before_cleanup/
+
+.claude/
